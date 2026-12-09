@@ -6,6 +6,7 @@ package annexb
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 )
@@ -31,32 +32,85 @@ func (r *Reader) Next() ([]byte, error) { //nolint:cyclop // Keep delimiter and 
 		r.started = true
 	}
 	var data []byte
-	zeros := 0
+	zeros := 0 // zero bytes at the end of data
 	for {
-		readByte, err := r.stream.ReadByte()
-		if err != nil {
-			if errors.Is(err, io.EOF) && len(data) > 0 {
-				return data, nil
+		// A few bytes cost less one at a time, as with a source that returns one byte per Read.
+		if r.stream.Buffered() < 16 { //nolint:nestif // Keep the per-byte path inline, as it runs for each byte.
+			readByte, err := r.stream.ReadByte()
+			if err != nil {
+				return endOfStream(data, err)
 			}
+			if readByte == 1 && zeros >= 2 {
+				data = data[:len(data)-min(zeros, 3)]
+				zeros = 0
+				if len(data) > 0 {
+					return data, nil
+				}
 
-			return nil, err
-		}
-		if readByte == 1 && zeros >= 2 {
-			data = data[:len(data)-min(zeros, 3)]
-			zeros = 0
-			if len(data) > 0 {
-				return data, nil
+				continue
+			}
+			data = append(data, readByte)
+			if readByte == 0 {
+				zeros++
+			} else {
+				zeros = 0
 			}
 
 			continue
 		}
-		data = append(data, readByte)
-		if readByte == 0 {
-			zeros++
-		} else {
+		buf, _ := r.stream.Peek(r.stream.Buffered())
+		start := 0 // buf[:start] is in data or was a start code
+		for pos := 0; ; {
+			n := bytes.IndexByte(buf[pos:], 1)
+			if n < 0 {
+				break
+			}
+			i := pos + n
+			pos = i + 1
+			// Only a 1 after two or more zero bytes ends a NAL unit.
+			z := 0
+			for z < 3 && i-z > start && buf[i-z-1] == 0 {
+				z++
+			}
+			if i-z == start {
+				z += zeros
+			}
+			if z < 2 {
+				continue
+			}
+			data = append(data, buf[start:i]...)
+			data = data[:len(data)-min(z, 3)]
 			zeros = 0
+			start = pos
+			if len(data) > 0 {
+				_, _ = r.stream.Discard(pos)
+
+				return data, nil
+			}
 		}
+		data = append(data, buf[start:]...)
+		zeros = trailingZeros(buf[start:])
+		_, _ = r.stream.Discard(len(buf))
 	}
+}
+
+// endOfStream returns data as the final unit when the stream ends after it.
+func endOfStream(data []byte, err error) ([]byte, error) {
+	if errors.Is(err, io.EOF) && len(data) > 0 {
+		return data, nil
+	}
+
+	return nil, err
+}
+
+// trailingZeros returns the number of zero bytes at the end of b.
+func trailingZeros(b []byte) int {
+	n := 0
+	for n < len(b) && b[len(b)-1-n] == 0 {
+		n++
+	}
+
+	return n
 }
 
 func (r *Reader) readPrefix() error {
