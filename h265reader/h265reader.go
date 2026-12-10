@@ -15,6 +15,7 @@ import (
 type H265Reader struct {
 	reader     *annexb.Reader
 	includeSEI bool
+	pending    *NAL
 }
 
 var (
@@ -81,6 +82,7 @@ type NAL struct {
 }
 
 // NextNAL returns the next NAL unit, or io.EOF after the final unit.
+// Use either NextNAL or NextAccessUnit for the lifetime of a reader.
 func (reader *H265Reader) NextNAL() (*NAL, error) {
 	for {
 		data, err := reader.reader.Next()
@@ -94,6 +96,54 @@ func (reader *H265Reader) NextNAL() (*NAL, error) {
 		}
 
 		return nal, nil
+	}
+}
+
+// NextAccessUnit returns the next picture and its associated NAL units in Annex-B format for a single-layer stream.
+// It respects WithIncludeSEI and returns io.EOF when no more pictures remain.
+// Use either NextNAL or NextAccessUnit for the lifetime of a reader.
+func (reader *H265Reader) NextAccessUnit() ([]byte, error) {
+	nal := reader.pending
+	reader.pending = nil
+	var accessUnit []byte
+	hasSlice := false
+	for {
+		if nal == nil {
+			var err error
+			nal, err = reader.NextNAL()
+			if err != nil {
+				if hasSlice && errors.Is(err, io.EOF) {
+					return accessUnit, nil
+				}
+
+				return nil, err
+			}
+		}
+
+		if hasSlice && nal.startsAccessUnit() {
+			reader.pending = nal
+
+			return accessUnit, nil
+		}
+
+		accessUnit = append(accessUnit, 0x00, 0x00, 0x00, 0x01)
+		accessUnit = append(accessUnit, nal.Data...)
+		hasSlice = hasSlice || nal.isSlice()
+		nal = nil
+	}
+}
+
+func (h *NAL) isSlice() bool {
+	return h.NalUnitType < NalUnitTypeVps
+}
+
+func (h *NAL) startsAccessUnit() bool {
+	switch h.NalUnitType {
+	case NalUnitTypeAud, NalUnitTypeVps, NalUnitTypeSps, NalUnitTypePps, NalUnitTypePrefixSei:
+		return true
+	default:
+		// first_slice_segment_in_pic_flag is the first bit after the two-byte NAL header.
+		return h.isSlice() && len(h.Data) > 2 && h.Data[2]&0x80 != 0
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestH265Reader_NextNAL(t *testing.T) {
@@ -165,4 +166,60 @@ func TestNAL_parseHeader(t *testing.T) {
 	nal.parseHeader()
 
 	assert.True(t, nal.ForbiddenZeroBit)
+}
+
+func TestH265Reader_NextAccessUnit(t *testing.T) {
+	vps := []byte{0x40, 0x01, 0x0c}
+	sps := []byte{0x42, 0x01, 0x01}
+	pps := []byte{0x44, 0x01, 0xc1}
+	idrFirst := []byte{0x26, 0x01, 0xaf} // first_slice_segment_in_pic_flag set
+	idrRest := []byte{0x26, 0x01, 0x2f}
+	trailFirst := []byte{0x02, 0x01, 0xd0}
+	trailRest := []byte{0x02, 0x01, 0x50}
+	aud := []byte{0x46, 0x01, 0x50}
+
+	annexB := func(nals ...[]byte) []byte {
+		var out []byte
+		for _, nal := range nals {
+			out = append(out, 0x00, 0x00, 0x00, 0x01)
+			out = append(out, nal...)
+		}
+
+		return out
+	}
+
+	for _, test := range []struct {
+		name     string
+		stream   [][]byte
+		expected [][][]byte
+	}{
+		{
+			name:     "Slices",
+			stream:   [][]byte{vps, sps, pps, idrFirst, idrRest, trailFirst, trailRest, trailFirst},
+			expected: [][][]byte{{vps, sps, pps, idrFirst, idrRest}, {trailFirst, trailRest}, {trailFirst}},
+		},
+		{
+			name:     "AUD",
+			stream:   [][]byte{aud, idrFirst, aud, trailRest, aud, vps, sps, pps, idrFirst},
+			expected: [][][]byte{{aud, idrFirst}, {aud, trailRest}, {aud, vps, sps, pps, idrFirst}},
+		},
+		{
+			name:     "TrailingHeaders",
+			stream:   [][]byte{idrFirst, aud, vps, sps, pps},
+			expected: [][][]byte{{idrFirst}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reader, err := NewReader(bytes.NewReader(annexB(test.stream...)))
+			require.NoError(t, err)
+			for _, nals := range test.expected {
+				accessUnit, nextErr := reader.NextAccessUnit()
+				require.NoError(t, nextErr)
+				require.Equal(t, annexB(nals...), accessUnit)
+			}
+
+			_, err = reader.NextAccessUnit()
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
 }
