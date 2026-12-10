@@ -167,3 +167,70 @@ func TestTrailing01AfterStartCode(t *testing.T) {
 		require.NotNil(t, nal)
 	}
 }
+
+func TestNextAccessUnit(t *testing.T) {
+	sps := []byte{0x67, 0x42}
+	pps := []byte{0x68, 0xce}
+	idrFirst := []byte{0x65, 0x88} // first_mb_in_slice == 0
+	idrRest := []byte{0x65, 0x40}  // first_mb_in_slice == 1
+	pFirst := []byte{0x41, 0x9a}
+	pRest := []byte{0x41, 0x40}
+	aud := []byte{0x09, 0xf0}
+	partitionA := []byte{0x42, 0x80}
+	partitionB := []byte{0x43, 0x80}
+
+	annexB := func(nals ...[]byte) []byte {
+		var out []byte
+		for _, nal := range nals {
+			out = append(out, 0x00, 0x00, 0x00, 0x01)
+			out = append(out, nal...)
+		}
+
+		return out
+	}
+
+	for _, test := range []struct {
+		name     string
+		stream   [][]byte
+		expected [][][]byte
+	}{
+		{
+			name:     "Slices",
+			stream:   [][]byte{sps, pps, idrFirst, idrRest, pFirst, pRest, pFirst},
+			expected: [][][]byte{{sps, pps, idrFirst, idrRest}, {pFirst, pRest}, {pFirst}},
+		},
+		{
+			name:     "AUD",
+			stream:   [][]byte{aud, idrFirst, aud, pRest, aud, sps, pps, idrFirst},
+			expected: [][][]byte{{aud, idrFirst}, {aud, pRest}, {aud, sps, pps, idrFirst}},
+		},
+		{
+			name:     "SPS",
+			stream:   [][]byte{sps, pps, idrFirst, sps, pps, idrRest},
+			expected: [][][]byte{{sps, pps, idrFirst}, {sps, pps, idrRest}},
+		},
+		{
+			name:     "DataPartitions",
+			stream:   [][]byte{partitionA, partitionB, partitionA, partitionB},
+			expected: [][][]byte{{partitionA, partitionB}, {partitionA, partitionB}},
+		},
+		{
+			name:     "TrailingHeaders",
+			stream:   [][]byte{idrFirst, aud, sps, pps},
+			expected: [][][]byte{{idrFirst}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require := require.New(t)
+			reader := CreateReader(annexB(test.stream...), require)
+			for _, nals := range test.expected {
+				accessUnit, err := reader.NextAccessUnit()
+				require.NoError(err)
+				require.Equal(annexB(nals...), accessUnit)
+			}
+
+			_, err := reader.NextAccessUnit()
+			require.ErrorIs(err, io.EOF)
+		})
+	}
+}

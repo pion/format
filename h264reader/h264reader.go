@@ -15,6 +15,7 @@ import (
 type H264Reader struct {
 	reader     *annexb.Reader
 	includeSEI bool
+	pending    *NAL
 }
 
 var (
@@ -74,6 +75,7 @@ type NAL struct {
 }
 
 // NextNAL returns the next NAL unit, or io.EOF after the final unit.
+// Use either NextNAL or NextAccessUnit for the lifetime of a reader.
 func (reader *H264Reader) NextNAL() (*NAL, error) {
 	for {
 		data, err := reader.reader.Next()
@@ -87,6 +89,60 @@ func (reader *H264Reader) NextNAL() (*NAL, error) {
 		}
 
 		return nal, nil
+	}
+}
+
+// NextAccessUnit returns the next picture and its associated NAL units in Annex-B format.
+// It respects WithIncludeSEI and returns io.EOF when no more pictures remain.
+// Use either NextNAL or NextAccessUnit for the lifetime of a reader.
+// Slice-based boundary detection assumes slices arrive in macroblock order.
+func (reader *H264Reader) NextAccessUnit() ([]byte, error) {
+	nal := reader.pending
+	reader.pending = nil
+	var accessUnit []byte
+	hasSlice := false
+	for {
+		if nal == nil {
+			var err error
+			nal, err = reader.NextNAL()
+			if err != nil {
+				if hasSlice && errors.Is(err, io.EOF) {
+					return accessUnit, nil
+				}
+
+				return nil, err
+			}
+		}
+
+		if hasSlice && nal.startsAccessUnit() {
+			reader.pending = nal
+
+			return accessUnit, nil
+		}
+
+		accessUnit = append(accessUnit, 0x00, 0x00, 0x00, 0x01)
+		accessUnit = append(accessUnit, nal.Data...)
+		hasSlice = hasSlice || nal.isSlice()
+		nal = nil
+	}
+}
+
+func (h *NAL) isSlice() bool {
+	switch h.UnitType {
+	case NalUnitTypeCodedSliceNonIdr, NalUnitTypeCodedSliceDataPartitionA, NalUnitTypeCodedSliceIdr:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *NAL) startsAccessUnit() bool {
+	switch h.UnitType {
+	case NalUnitTypeAUD, NalUnitTypeSPS, NalUnitTypePPS, NalUnitTypeSEI:
+		return true
+	default:
+		// shortcut: assumes the first slice starts at macroblock zero, compare picture headers to support arbitrary slice order.
+		return h.isSlice() && len(h.Data) > 1 && h.Data[1]&0x80 != 0
 	}
 }
 
